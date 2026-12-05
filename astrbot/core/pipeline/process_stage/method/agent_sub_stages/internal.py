@@ -14,11 +14,8 @@ from astrbot.core.agent_input import (
 )
 from astrbot.core.agent_output import present_turn
 from astrbot.core.agent_output_content import chain_from_content
-from astrbot.core.llm_error_messages import (
-    LLM_ERROR_CODE_EXTRA_KEY,
-    LLM_ERROR_MESSAGE_EXTRA_KEY,
-)
-from astrbot.core.message.components import File, Image, Json, Record, Reply, Video
+from astrbot.core.llm_error_messages import LLM_ERROR_MESSAGE_EXTRA_KEY
+from astrbot.core.message.components import File, Image, Record, Reply, Video
 from astrbot.core.message.message_event_result import (
     MessageChain,
     MessageEventResult,
@@ -32,13 +29,30 @@ from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.speech_output import stream_speech
 from astrbot.core.utils.active_event_registry import active_event_registry
-from astrbot.core.utils.plugin_scope import plugin_scope
 
 from ....context import PipelineContext
 from ...follow_up import (
     finalize_follow_up_capture,
     prepare_follow_up_capture,
     try_capture_follow_up,
+)
+
+# 模型在主动轮次里"收尾就走"时不带任何有效内容，这些短语视为空产出。
+_EMPTY_CLOSING_TEXTS = frozenset(
+    {
+        "task complete",
+        "task completed",
+        "completed",
+        "complete",
+        "done",
+        "finished",
+        "ok",
+        "okay",
+        "完成",
+        "已完成",
+        "任务完成",
+        "任务已完成",
+    }
 )
 
 
@@ -99,9 +113,11 @@ class InternalAgentSubStage(Stage):
             )
             if not has_input and event.get_extra("provider_request") is None:
                 return
-            # Wakeups queue their own turns, including when they use the selected session.
+            # Explicit session wakeups are queued turns; their sender already tried steering.
             active = (
-                runtime.active_turn(event.unified_msg_origin) if not is_wakeup else None
+                runtime.active_turn(event.unified_msg_origin)
+                if target is None
+                else None
             )
             if active is not None:
                 selected = await runtime.open_session(
@@ -113,13 +129,9 @@ class InternalAgentSubStage(Stage):
             if capture is not None:
                 consumed, activated = await prepare_follow_up_capture(capture)
                 if consumed:
-                    follow_up = {"target_run_id": capture.target_run_id}
-                    if active is not None and event.get_platform_name() == "webchat":
-                        target = active.input.event
-                        # The WebChat request and agent runtime use different IDs.
-                        follow_up["target_run_id"] = str(target.message_obj.message_id)
-                        follow_up["_target_turn_id"] = target.get_extra("turn_id")
-                    event.set_extra("_follow_up_captured", follow_up)
+                    event.set_extra(
+                        "_follow_up_captured", {"target_run_id": capture.target_run_id}
+                    )
                     return
             if not is_wakeup:
                 try:
@@ -157,14 +169,12 @@ class InternalAgentSubStage(Stage):
                 else None,
             )
             session.runtime_name = runtime_name
-            request = event.get_extra("provider_request")
-            with plugin_scope(getattr(request, "_plugin_id", None)):
-                turn = await session.run_turn(
-                    input,
-                    admit=partial(
-                        admit_agent_input, self.ctx.plugin_manager.context, input
-                    ),
-                )
+            turn = await session.run_turn(
+                input,
+                admit=partial(
+                    admit_agent_input, self.ctx.plugin_manager.context, input
+                ),
+            )
             active_event_registry.register_agent_stop_callback(event, turn.request_stop)
             stream_to_general = (
                 self.unsupported_streaming_strategy == "turn_off"
@@ -216,13 +226,14 @@ class InternalAgentSubStage(Stage):
                     event.set_result(
                         MessageEventResult(
                             chain=chain.chain,
-                            type=chain.type,
                             result_content_type=ResultContentType.LLM_RESULT,
                         )
                     )
                     yield
                     event.clear_result()
                 result = await turn.result()
+            if not emit_output and result.status == TurnStatus.COMPLETED:
+                await self._deliver_silent_turn_fallback(event, result)
             if result.status == TurnStatus.CANCELLED and not event.get_extra(
                 "agent_user_aborted"
             ):
@@ -249,23 +260,7 @@ class InternalAgentSubStage(Stage):
                 or event.get_extra(LLM_ERROR_MESSAGE_EXTRA_KEY)
                 or f"Error occurred while processing agent request: {exc}"
             )
-            if event.get_platform_name() == "webchat":
-                await event.send(
-                    MessageChain(
-                        type="chatui_error",
-                        chain=[
-                            Json(
-                                {
-                                    "code": event.get_extra(LLM_ERROR_CODE_EXTRA_KEY)
-                                    or "agent_error",
-                                    "message": str(error),
-                                }
-                            )
-                        ],
-                    )
-                )
-            else:
-                await event.send(MessageChain().message(str(error)))
+            await event.send(MessageChain().message(str(error)))
         finally:
             if turn is not None:
                 active_event_registry.unregister_agent_stop_callback(
@@ -282,3 +277,47 @@ class InternalAgentSubStage(Stage):
                 await finalize_follow_up_capture(
                     capture, activated=activated, consumed_marked=consumed
                 )
+
+    async def _deliver_silent_turn_fallback(
+        self, event: AstrMessageEvent, result: object
+    ) -> None:
+        """兜底投递主动轮次（cron / background_task）的产出。
+
+        这些轮次关闭了自动输出，只认模型主动调用 ``send_message_to_user``。
+        模型没调用时整轮会静默结束：用户侧什么都收不到，日志里只有一句收尾语。
+        这里补一次直发，至少让用户知道任务跑过了，以及为什么没有真正的内容。
+        """
+        if getattr(event, "_has_send_oper", False):
+            return
+        sent_texts = event.get_extra(
+            "_send_message_to_user_current_session_plain_texts", []
+        )
+        if isinstance(sent_texts, list) and sent_texts:
+            return
+
+        meta = event.get_extra("cron_job")
+        label = "主动任务"
+        if isinstance(meta, dict) and meta.get("name"):
+            label = str(meta["name"])
+
+        text = str(getattr(result, "text", "") or "").strip()
+        if len(text) < 8 or text.lower().strip(" .!！。:：") in _EMPTY_CLOSING_TEXTS:
+            body = (
+                f"[兜底]「{label}」本轮已执行，但模型既没有调用 send_message_to_user，"
+                "也没有产出可投递的正文，原本会静默结束、你什么都收不到。\n"
+                "这条消息是系统兜底发出的。若反复出现，请检查该轮命中的模型是否支持工具调用。"
+            )
+        else:
+            body = f"[兜底]「{label}」未调用发送工具，以下是本轮正文：\n{text}"
+
+        try:
+            await event.send(MessageChain().message(body))
+        except Exception:
+            logger.warning("主动任务兜底投递失败", exc_info=True)
+            return
+        logger.warning(
+            "[%s] %s 未调用 send_message_to_user，已兜底投递（%d 字）",
+            getattr(event, "source", "cron"),
+            label,
+            len(body),
+        )
